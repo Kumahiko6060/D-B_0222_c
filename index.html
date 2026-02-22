@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Delta 11 - Kat'z Special</title>
+    <style>
+        body { background: #000; color: #fff; font-family: 'Arial Black', sans-serif; text-align: center; margin: 0; overflow: hidden; }
+        #header { padding: 8px; background: #222; font-size: 14px; color: #888; }
+        #speed-box { font-size: 120px; line-height: 1; margin: 5px 0; color: #fff; }
+        #lap-box { font-size: 45px; color: #0f0; margin-bottom: 5px; }
+        #status { font-size: 14px; margin-bottom: 5px; padding: 5px; }
+        #log { font-family: monospace; font-size: 11px; text-align: left; padding: 10px; height: 150px; overflow-y: auto; background: #111; color: #0f0; border-top: 1px solid #333; }
+        .bt-connected { color: #0f0; font-weight: bold; }
+        .bt-disconnected { color: #f00; }
+    </style>
+</head>
+<body>
+
+<div id="header">SUZUKA SESSION - Delta 11 BT Integrated</div>
+<div id="speed-box">0</div>
+<div id="lap-box">--.---</div>
+<div id="status" class="bt-disconnected">TAP TO CONNECT M5</div>
+
+<div id="log">READY... (D1-D13 & T1-T15 Enabled)</div>
+
+<script>
+// ★GASのURLをここに貼り付けてください
+const GAS_URL = "https://script.google.com/macros/s/AKfycbyNIzYchHg_J0obGf2vFYR3f-81mp6s31vteG7-KYt0WbEORWmrnZZLaKxVp-lvzZeL/exec"; 
+
+// --- Kat'z仕様：全デルタゲート設定 ---
+const gates = [
+    { name: "D1",  p1: {lat: 34.842750, lng: 136.538530}, p2: {lat: 34.842210, lng: 136.538000} },
+    { name: "D2",  p1: {lat: 34.843180, lng: 136.536970}, p2: {lat: 34.842800, lng: 136.536500} },
+    { name: "D3",  p1: {lat: 34.844620, lng: 136.534880}, p2: {lat: 34.844200, lng: 136.534200} },
+    { name: "D4",  p1: {lat: 34.849150, lng: 136.531070}, p2: {lat: 34.848800, lng: 136.530500} },
+    { name: "D5",  p1: {lat: 34.849410, lng: 136.530660}, p2: {lat: 34.849000, lng: 136.530000} },
+    { name: "D6",  p1: {lat: 34.847580, lng: 136.529060}, p2: {lat: 34.847000, lng: 136.528500} },
+    { name: "D7",  p1: {lat: 34.844370, lng: 136.530180}, p2: {lat: 34.844000, lng: 136.529500} },
+    { name: "D8",  p1: {lat: 34.843510, lng: 136.531230}, p2: {lat: 34.843000, lng: 136.530500} },
+    { name: "D9",  p1: {lat: 34.842210, lng: 136.531120}, p2: {lat: 34.841800, lng: 136.530500} },
+    { name: "D10", p1: {lat: 34.839950, lng: 136.528390}, p2: {lat: 34.839500, lng: 136.527800} },
+    { name: "D11", p1: {lat: 34.838400, lng: 136.526250}, p2: {lat: 34.838000, lng: 136.525500} },
+    { name: "D12", p1: {lat: 34.836050, lng: 136.531800}, p2: {lat: 34.835500, lng: 136.531200} },
+    { name: "D13", p1: {lat: 34.836750, lng: 136.533220}, p2: {lat: 34.836200, lng: 136.532500} },
+    { name: "FINISH", p1: {lat: 34.845117, lng: 136.538775}, p2: {lat: 34.844881, lng: 136.538420} }
+];
+
+let lastPoint = null;
+let lapStartTime = 0;
+let lastGateTime = 0;
+const logDiv = document.getElementById('log');
+
+function addLog(msg) {
+    const time = new Date().toLocaleTimeString().split(' ')[0];
+    logDiv.innerHTML = `[${time}] ${msg}<br>` + logDiv.innerHTML;
+    if (logDiv.childNodes.length > 50) logDiv.removeChild(logDiv.lastChild);
+}
+
+// Bluetooth接続 (Bluefy / Chrome)
+document.body.addEventListener('click', async () => {
+    if (!navigator.bluetooth) { addLog("BLE NOT SUPPORTED"); return; }
+    try {
+        const device = await navigator.bluetooth.requestDevice({
+            filters: [{ name: 'M5_SUZUKA_PRO' }],
+            optionalServices: ['4fafc201-1fb5-459e-8fcc-c5c9c331914b']
+        });
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService('4fafc201-1fb5-459e-8fcc-c5c9c331914b');
+        const char = await service.getCharacteristic('beb5483e-36e1-4688-b7f5-ea07361b26a8');
+        
+        await char.startNotifications();
+        char.addEventListener('characteristicvaluechanged', (e) => {
+            const raw = new TextDecoder().decode(e.target.value);
+            handleIncomingData(raw);
+        });
+        
+        document.getElementById('status').innerText = "M5 CONNECTED";
+        document.getElementById('status').className = "bt-connected";
+        addLog("SYSTEM ONLINE: M5 CONNECTED");
+    } catch (err) { addLog("BLE ERR: " + err); }
+});
+
+function handleIncomingData(raw) {
+    const lines = raw.trim().split('\n');
+    lines.forEach(line => {
+        const p = line.split(',');
+        const type = p[0];
+
+        if (type === 'G') { // GPS座標データ -> デルタ判定
+            const lat = parseFloat(p[1]), lng = parseFloat(p[2]), speed = parseFloat(p[3]);
+            document.getElementById('speed-box').innerText = Math.round(speed);
+            processLapLogic(lat, lng);
+        } 
+        else if (type === 'B') { // M5確定ボトムデータ -> GAS転送
+            const name = p[1], val = parseFloat(p[2]);
+            addLog(`BOTTOM: ${name} = ${val}km/h`);
+            sendToGAS({ type: "BOTTOM", name: name, value: val });
+        }
+    });
+}
+
+function processLapLogic(lat, lng) {
+    const now = Date.now();
+    const currentPoint = { lat, lng, time: now };
+
+    if (lastPoint) {
+        gates.forEach(gate => {
+            const crossingTime = checkGate(lastPoint, currentPoint, gate);
+            if (crossingTime) {
+                if (gate.name === "FINISH") {
+                    if (lapStartTime > 0) {
+                        const lapTime = (crossingTime - lapStartTime) / 1000;
+                        document.getElementById('lap-box').innerText = lapTime.toFixed(3);
+                        sendToGAS({ type: "FINISH", value: lapTime });
+                    }
+                    lapStartTime = crossingTime;
+                    lastGateTime = crossingTime;
+                    addLog("--- LAP FINISH ---");
+                } else {
+                    // 区間デルタ計算
+                    const deltaVal = (crossingTime - (lastGateTime || lapStartTime)) / 1000;
+                    if (lapStartTime > 0) {
+                        sendToGAS({ type: "SECTOR", name: gate.name, value: deltaVal });
+                        addLog(`${gate.name}: ${deltaVal.toFixed(3)}s`);
+                    }
+                    lastGateTime = crossingTime;
+                }
+            }
+        });
+    }
+    lastPoint = currentPoint;
+}
+
+// 線分交差ロジック
+function checkGate(p1, p2, gate) {
+    const denom = (gate.p2.lat - gate.p1.lat) * (p2.lng - p1.lng) - (gate.p2.lng - gate.p1.lng) * (p2.lat - p1.lat);
+    if (Math.abs(denom) < 1e-12) return null;
+    const ua = ((gate.p2.lng - gate.p1.lng) * (p1.lat - gate.p1.lat) - (gate.p2.lat - gate.p1.lat) * (p1.lng - gate.p1.lng)) / denom;
+    const ub = ((p2.lng - p1.lng) * (p1.lat - gate.p1.lat) - (p2.lat - p1.lat) * (p1.lng - gate.p1.lng)) / denom;
+    if (ua >= 0 && ua <= 1 && ub >= 0 && ub <= 1) {
+        return p1.time + (p2.time - p1.time) * ua; // 補間
+    }
+    return null;
+}
+
+async function sendToGAS(payload) {
+    try {
+        fetch(GAS_URL, { method: 'POST', mode: 'no-cors', body: JSON.stringify(payload) });
+    } catch (e) { console.error(e); }
+}
+</script>
+</body>
+</html>
